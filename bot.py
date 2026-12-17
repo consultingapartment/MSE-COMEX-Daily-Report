@@ -1,19 +1,24 @@
 # ==========================================
-# МХБ & COMEX ӨДРИЙН АРИЛЖААНЫ ТОЙМ - TELEGRAM BOT (БҮРЭН ЭХ КОД)
-# Шинэчлэгдсэн mseSessionToken + Next-Action (42 char) + 21 MSE Endpoint + COMEX
+# МХБ & COMEX ӨДРИЙН АРИЛЖААНЫ ТОЙМ - TELEGRAM BOT (ШИНЭЧИЛСЭН БҮРЭН КОД)
+# Багцын арилжааны тикер код + 2 эх сурвалжтай COMEX (comex.mse.mn + mse.mn/trade comexAuction fallback)
+# + resolve_trade_date + FORCE_RUN + Auto Next-Action + Telegram Markdown Fallback
 # ==========================================
 
 import os
-import requests
-import json
 import re
 import io
+import json
 import urllib3
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 import pandas as pd
 import numpy as np
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import squarify
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin
@@ -21,30 +26,39 @@ from urllib.parse import urljoin
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 # ==========================================
-# 1. ТОХИРГОО БОЛОН ШИНЭЧЛЭГДСЭН ПАРАМЕТРҮҮД
+# 1. ТОХИРГОО
 # ==========================================
 
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-CHANNEL = os.getenv("CHANNEL", "@openburry")
+BOT_TOKEN = (os.getenv("BOT_TOKEN") or "").strip()
+CHANNEL = (os.getenv("CHANNEL") or "@openburry").strip()
+FORCE_RUN = (os.getenv("FORCE_RUN") or "").strip().lower() in ("1", "true", "yes")
+
+UB_TZ = ZoneInfo("Asia/Ulaanbaatar")
 
 plt.rcParams["font.family"] = "DejaVu Sans"
 
 MSE_BASE_URL = "https://mse.mn"
 MSE_URL = "https://mse.mn/todays-trade"
+MSE_TRADE_URL = "https://mse.mn/trade"
 MSE_SETTINGS_URL = "https://mse.mn/api/public/settings"
 MSE_SESSION_TOKEN_URL = "https://mse.mn/api/auth/session-token"
 COMEX_BASE_URL = "https://comex.mse.mn"
+COMEX_LIST_URL = "https://comex.mse.mn/show_trading_infos"
 
-# Таны cURL-ээс авсан шинэ 42 тэмдэгттэй next-action хэш
-DEFAULT_NEXT_ACTION = os.getenv(
-    "MSE_NEXT_ACTION",
-    "7f15ecc768683d85b3e8f80304cb1bba603ff76b3e"
-)
+DEFAULT_NEXT_ACTION = (
+    os.getenv("MSE_NEXT_ACTION") or "7f15ecc768683d85b3e8f80304cb1bba603ff76b3e"
+).strip()
 
-# Таны cURL-ээс авсан шинэчлэгдсэн next-router-state-tree
 NEXT_ROUTER_STATE_TREE = (
     "%5B%22%22%2C%7B%22children%22%3A%5B%22(navbar)%22%2C%7B%22children%22%3A%5B"
     "%22(trade)%22%2C%7B%22children%22%3A%5B%22todays-trade%22%2C%7B%22children%22%3A%5B"
+    "%22__PAGE__%22%2C%7B%7D%2Cnull%2Cnull%5D%7D%2Cnull%2Cnull%5D%7D%2Cnull%2Cnull%5D%7D"
+    "%2Cnull%2Cnull%5D%7D%2Cnull%2Cnull%2Ctrue%5D"
+)
+
+MSE_TRADE_ROUTER_STATE_TREE = (
+    "%5B%22%22%2C%7B%22children%22%3A%5B%22(navbar)%22%2C%7B%22children%22%3A%5B"
+    "%22(coalTrade)%22%2C%7B%22children%22%3A%5B%22trade%22%2C%7B%22children%22%3A%5B"
     "%22__PAGE__%22%2C%7B%7D%2Cnull%2Cnull%5D%7D%2Cnull%2Cnull%5D%7D%2Cnull%2Cnull%5D%7D"
     "%2Cnull%2Cnull%5D%7D%2Cnull%2Cnull%2Ctrue%5D"
 )
@@ -63,21 +77,25 @@ BROWSER_HEADERS = {
     "User-Agent": USER_AGENT,
 }
 
-# Анхны суурь Cookie (сесс эхлэхэд шинэчлэгдэнэ)
-INITIAL_COOKIES = {
-    "_ga": "GA1.1.880138786.1757978109",
-    "_ga_4JVXGPBK2L": "GS2.1.s1789177239$o399$g1$t1789177252$j47$l0$h0",
-    "twk_uuid_63cf736547425128790f4ccf": (
-        "%7B%22uuid%22%3A%221.MSPsb2oEazmyvFvbtbNskGiR8804FNrb0jHm1K9kkWOvva2uryRbfbvf8HSoKUAnD7QxdZGcRaWLlXmdlekf1mb1ISNsBnoAT9WNjuWfMmLGI"
-        "%22%2C%22version%22%3A3%2C%22domain%22%3A%22mse.mn%22%2C%22ts%22%3A1790082249434%7D"
-    ),
-    "mseSessionToken": os.getenv(
-        "MSE_SESSION_TOKEN",
-        "v1.eyJmcCI6ImYwZTJiOTI1Mzc3MTUxYzYiLCJpcCI6IjY0LjExOS4yMS4xMTMiLCJpYXQiOjE3OTQ0OTU2NDM1MDMsImV4cCI6MTc5NDQ5OTI0MzUwMywianRpIjoiME9zTG9XMUszWUx1bmE3ZyJ9.QeAlnqxWEV-QB1CYzVPUJj_N7FBeiYuvEcQHpnFknEI"
-    ),
+COMEX_HEADERS = {
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+    "Accept-Language": "en-US,en;q=0.9,mn;q=0.8",
+    "Cache-Control": "max-age=0",
+    "Connection": "keep-alive",
+    "DNT": "1",
+    "Referer": COMEX_LIST_URL,
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "same-origin",
+    "Sec-Fetch-User": "?1",
+    "Upgrade-Insecure-Requests": "1",
+    "User-Agent": USER_AGENT,
+    "sec-ch-ua": SEC_CH_UA,
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Windows"',
 }
 
-def build_action_headers(next_action):
+def build_action_headers(next_action, router_state_tree=NEXT_ROUTER_STATE_TREE, referer=MSE_URL):
     return {
         "Accept": "text/x-component",
         "Accept-Language": "en-US,en;q=0.9,mn;q=0.8",
@@ -85,13 +103,13 @@ def build_action_headers(next_action):
         "Content-Type": "text/plain;charset=UTF-8",
         "DNT": "1",
         "Origin": "https://mse.mn",
-        "Referer": "https://mse.mn/todays-trade",
+        "Referer": referer,
         "Sec-Fetch-Dest": "empty",
         "Sec-Fetch-Mode": "cors",
         "Sec-Fetch-Site": "same-origin",
         "User-Agent": USER_AGENT,
         "next-action": next_action,
-        "next-router-state-tree": NEXT_ROUTER_STATE_TREE,
+        "next-router-state-tree": router_state_tree,
         "sec-ch-ua": SEC_CH_UA,
         "sec-ch-ua-mobile": "?0",
         "sec-ch-ua-platform": '"Windows"',
@@ -146,6 +164,64 @@ def to_number(value):
     except Exception:
         return 0.0
 
+def extract_first_number(value):
+    """'121.00 USD', '1,265.50 CNY' зэрэг валюттай текстээс эхний тоог гаргана."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float, np.number)):
+        return float(value)
+    s = str(value).strip()
+    if not s or s in ("-", "—", "nan", "None"):
+        return None
+    m = re.search(r"[-+]?\d+(?:,\d{3})*(?:\.\d+)?|[-+]?\d*\.\d+", s)
+    if not m:
+        return None
+    try:
+        return float(m.group(0).replace(",", ""))
+    except ValueError:
+        return None
+
+def fix_encoding(text):
+    if not text:
+        return ""
+    try:
+        return str(text).encode("latin1").decode("utf-8").strip()
+    except Exception:
+        return str(text).strip()
+
+def extract_item_ymd(val):
+    """Огнооны текстээс (ISO UTC эсвэл YYYY-MM-DD) УБ цагаар YYYY-MM-DD ялгана."""
+    if not val:
+        return ""
+    s = str(val).strip()
+    if "T" in s and (s.endswith("Z") or re.search(r"[+-]\d{2}:?\d{2}$", s)):
+        ts = pd.to_datetime(s, errors="coerce", utc=True)
+        if pd.notna(ts):
+            return ts.tz_convert(UB_TZ).strftime("%Y-%m-%d")
+    m = re.search(r"\b(20\d{2})[-./](\d{1,2})[-./](\d{1,2})\b", s)
+    if m:
+        try:
+            return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).strftime("%Y-%m-%d")
+        except ValueError:
+            return ""
+    return ""
+
+def parse_lot_tons(val):
+    """'10 багц / 64,000' эсвэл '64,000 тонн' хэлбэрээс тонныг алдахгүй салгана."""
+    if not val:
+        return 0.0
+    s = str(val).strip()
+    m_lot = re.search(r"[\d,\.]+\s*(?:багц|lot)?\s*/\s*([\d,\.]+)", s, re.IGNORECASE)
+    if m_lot:
+        return to_number(m_lot.group(1))
+    m_ton = re.search(r"([\d,\.]+)\s*тонн", s, re.IGNORECASE)
+    if m_ton:
+        return to_number(m_ton.group(1))
+    num = extract_first_number(s)
+    return num if num is not None else 0.0
+
 def parse_rsc_response(response_text):
     for line in response_text.splitlines():
         line = line.strip()
@@ -163,7 +239,37 @@ def parse_rsc_response(response_text):
                 pass
     return None
 
-def call_mse_endpoint(session, endpoint, next_action, parameter="?lang=mn"):
+def parse_comex_auction_rsc(response_text):
+    """comexAuction RSC хариунаас data жагсаалтыг ялгаж авна."""
+    for line in response_text.splitlines():
+        line = line.strip()
+        if not line or ":" not in line:
+            continue
+        _, _, body = line.partition(":")
+        body = body.strip()
+        if not body or not body.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(body)
+            if isinstance(parsed, dict) and isinstance(parsed.get("data"), list):
+                return parsed["data"]
+        except Exception:
+            try:
+                obj, _ = json.JSONDecoder().raw_decode(body)
+                if isinstance(obj, dict) and isinstance(obj.get("data"), list):
+                    return obj["data"]
+            except Exception:
+                continue
+    return None
+
+def call_mse_endpoint(
+    session,
+    endpoint,
+    next_action,
+    parameter="?lang=mn",
+    target_url=MSE_URL,
+    router_state_tree=NEXT_ROUTER_STATE_TREE,
+):
     payload = json.dumps([
         {
             "url": endpoint,
@@ -172,8 +278,8 @@ def call_mse_endpoint(session, endpoint, next_action, parameter="?lang=mn"):
         }
     ])
     response = session.post(
-        MSE_URL,
-        headers=build_action_headers(next_action),
+        target_url,
+        headers=build_action_headers(next_action, router_state_tree=router_state_tree, referer=target_url),
         data=payload,
         verify=False,
         timeout=30
@@ -187,10 +293,33 @@ def call_mse_endpoint(session, endpoint, next_action, parameter="?lang=mn"):
 # 4. SESSION TOKEN & NEXT-ACTION АВТОМАТ ТОХИРУУЛГА
 # ==========================================
 
+def create_clean_mse_session():
+    """Хуучирсан/өөр IP-тай mseSessionToken шахахгүйгээр цэвэр сесс үүсгэнэ."""
+    session = requests.Session()
+    env_token = (os.getenv("MSE_SESSION_TOKEN") or "").strip()
+    if env_token:
+        session.cookies.set("mseSessionToken", env_token, domain="mse.mn")
+    return session
+
+def create_comex_session():
+    """Retry хамгаалалттай COMEX сесс үүсгэнэ."""
+    session = requests.Session()
+    session.headers.update(COMEX_HEADERS)
+    retry = Retry(
+        total=3,
+        backoff_factor=1.0,
+        status_forcelist=[429, 500, 502, 503, 504],
+        allowed_methods=["GET"],
+    )
+    adapter = HTTPAdapter(max_retries=retry)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
 def refresh_mse_session_token(session):
     """
     /api/public/settings болон /api/auth/session-token дуудаж
-    тухайн серверийн IP дээр шинэ mseSessionToken cookie авна.
+    тухайн runner-ийн IP дээр хүчинтэй шинэ mseSessionToken авна.
     """
     api_headers = {
         "Accept": "*/*",
@@ -216,12 +345,10 @@ def refresh_mse_session_token(session):
     try:
         post_headers = dict(api_headers)
         post_headers["Content-Type"] = "application/json"
-        post_headers["Content-Length"] = "0"
 
         r = session.post(MSE_SESSION_TOKEN_URL, headers=post_headers, data="", verify=False, timeout=15)
         print(f"🔑 Session-Token API статус: {r.status_code}")
 
-        # Хэрэв JSON дотор токен буцаасан бол cookie-д суулгах
         if r.status_code == 200 and r.text.strip().startswith("{"):
             try:
                 data = r.json()
@@ -253,7 +380,7 @@ def extract_chunks_from_webpack(webpack_js_text):
     prefix_map = {}
     for k_str, k_num, val in prefix_pairs:
         key = k_str or k_num
-        if not re.fullmatch(r'[0-9a-f]{16}', val) and len(val) < 120:
+        if not re.fullmatch(r"[0-9a-f]{16}", val) and len(val) < 120:
             prefix_map[key] = val
 
     for k_str, k_num, h in hash_pairs:
@@ -265,15 +392,17 @@ def extract_chunks_from_webpack(webpack_js_text):
     return chunk_urls
 
 def discover_candidate_actions(session):
-    """Хэрэв Next-Action дахин солигдвол JS chunk-уудаас 40-44 урттай хэшийг автоматаар хайх"""
+    """Хэрэв Next-Action солигдвол JS chunk-уудаас 40-44 урттай шинэ хэшийг автоматаар хайх."""
     print("🔎 MSE сайтаас шинэ Next-Action хэш кодыг хайж байна...")
     chunk_urls = set()
     webpack_urls = set()
 
     probe_requests = [
         (MSE_URL, {"RSC": "1", "next-router-state-tree": NEXT_ROUTER_STATE_TREE, "User-Agent": USER_AGENT}),
+        (MSE_TRADE_URL, {"RSC": "1", "next-router-state-tree": MSE_TRADE_ROUTER_STATE_TREE, "User-Agent": USER_AGENT}),
         (MSE_BASE_URL, {"RSC": "1", "next-router-prefetch": "1", "next-url": "/todays-trade", "User-Agent": USER_AGENT}),
         (MSE_URL, BROWSER_HEADERS),
+        (MSE_TRADE_URL, BROWSER_HEADERS),
         (MSE_BASE_URL, BROWSER_HEADERS),
     ]
 
@@ -317,7 +446,7 @@ def discover_candidate_actions(session):
                 if h not in priority_hashes:
                     priority_hashes.append(h)
 
-            if "tradingStatus" in js or "hasToken" in js or "todays-trade" in js or "menuData" in js:
+            if any(k in js for k in ("tradingStatus", "comexAuction", "hasToken", "todays-trade", "menuData")):
                 for h in re.findall(r'"([0-9a-f]{40,44})"', js):
                     if h not in priority_hashes:
                         priority_hashes.append(h)
@@ -331,24 +460,28 @@ def discover_candidate_actions(session):
     return priority_hashes + other_hashes
 
 def resolve_mse_session():
-    """Сесс үүсгэж, mseSessionToken авч, Next-Action хэшийг шалгаж баталгаажуулах"""
-    for attempt in range(1, 4):
-        session = requests.Session()
-        session.cookies.update(INITIAL_COOKIES)
-        refresh_mse_session_token(session)
+    """
+    Сесс үүсгэж, шинэ mseSessionToken авна.
+    DEFAULT_NEXT_ACTION дээр HTTP 404/410 ирвэл дэмий давтахгүйгээр
+    шууд шинэ хэш хайх горим руу шилжинэ.
+    """
+    session = create_clean_mse_session()
+    refresh_mse_session_token(session)
 
+    for attempt in range(1, 3):
         try:
             _, parsed = call_mse_endpoint(session, "tradingStatus1Count", DEFAULT_NEXT_ACTION)
             if isinstance(parsed, dict):
-                print(f"✅ Үндсэн Next-Action амжилттай холбогдлоо (Оролдлого {attempt}): {DEFAULT_NEXT_ACTION}")
+                print(f"✅ Үндсэн Next-Action амжилттай холбогдлоо: {DEFAULT_NEXT_ACTION}")
                 return session, DEFAULT_NEXT_ACTION
+            raise RuntimeError(f"COUNT хариу dict биш: {type(parsed).__name__}")
         except Exception as e:
-            print(f"⚠️ Оролдлого {attempt} ({DEFAULT_NEXT_ACTION[:12]}...): {e}")
-
-    # Хэрэв үндсэн хэш 404 өгвөл автоматаар шинэ хэш хайх
-    session = requests.Session()
-    session.cookies.update(INITIAL_COOKIES)
-    refresh_mse_session_token(session)
+            err_msg = str(e)
+            print(f"⚠️ Оролдлого {attempt} ({DEFAULT_NEXT_ACTION[:12]}...): {err_msg}")
+            if "HTTP 404" in err_msg or "HTTP 410" in err_msg:
+                break
+            session = create_clean_mse_session()
+            refresh_mse_session_token(session)
 
     candidates = discover_candidate_actions(session)
     for h in candidates:
@@ -358,6 +491,7 @@ def resolve_mse_session():
             _, parsed = call_mse_endpoint(session, "tradingStatus1Count", h)
             if isinstance(parsed, dict):
                 print(f"✅ Шинэ Next-Action автоматаар олдлоо: {h}")
+                print(f"   ℹ️ GitHub Secrets -> MSE_NEXT_ACTION утгыг '{h}' болгож шинэчилбэл илүү хурдан ажиллана.")
                 return session, h
         except Exception:
             continue
@@ -365,157 +499,389 @@ def resolve_mse_session():
     return session, DEFAULT_NEXT_ACTION
 
 # ==========================================
-# 5. COMEX (УУЛ УУРХАЙН БИРЖ) ТАТАХ ХЭСЭГ
+# 5. COMEX (УУЛ УУРХАЙН БИРЖ) ТАТАХ ХЭСЭГ — 2 ЭХ СУРВАЛЖТАЙ
 # ==========================================
 
-def parse_comex_table(url, date_str):
+def format_growth_str(growth):
+    raw = str(growth or "").strip()
+    cleaned = raw.replace("%", "").replace("+", "").replace(",", "").strip()
     try:
-        r = requests.get(url, headers=BROWSER_HEADERS, timeout=20, verify=False)
-        dfs = pd.read_html(io.StringIO(r.text), header=None)
-        if not dfs:
-            return None
-        df = dfs[0].dropna(how="all")
+        num = float(cleaned)
+    except ValueError:
+        num = None
 
-        trades = []
-        total_tons = 0
-        total_usd = 0
-        total_cny = 0
+    if num == 0:
+        return "➖ Өөрчлөлтгүй"
+    if num is not None and num < 0:
+        return f"▼ {raw} буурсан"
+    if num is not None and num > 0:
+        return f"▲ +{raw.lstrip('+')} өссөн"
+    return raw or "➖ Өөрчлөлтгүй"
 
-        for col in range(1, len(df.columns)):
-            info = {}
-            for _, row in df.iterrows():
-                key = str(row[0]).lower()
-                val = str(row[col])
-                if val == "nan" or val == "None":
-                    continue
-
-                if "худалдагч" in key and "нэр" in key:
-                    info["company"] = val
-                elif "ангилал" in key:
-                    info["type"] = val.split("/")[0].strip()
-                elif "хэлцэл хийгдсэн үнэ" in key:
-                    info["price"] = val
-                elif "өсөлтийн хувь" in key:
-                    info["growth"] = val
-                elif "нийт үнийн дүн" in key:
-                    info["total"] = val
-                    amt_m = re.search(r"([\d,\.]+)\s*(USD|CNY|MNT)", val, re.IGNORECASE)
-                    if amt_m:
-                        amt = float(amt_m.group(1).replace(",", ""))
-                        cur = amt_m.group(2).upper()
-                        if cur == "USD":
-                            total_usd += amt
-                        if cur == "CNY":
-                            total_cny += amt
-                elif "хэмжээ" in key and "тонн" in key:
-                    ton_m = re.search(r"(\d+)\s*тонн", val, re.IGNORECASE)
-                    if ton_m:
-                        tons = float(ton_m.group(1))
-                        info["tons"] = tons
-                        total_tons += tons
-
-            if "company" in info:
-                trades.append(info)
-
-        text = f"📊 *COMEX — {date_str} УУЛ УУРХАЙН АРИЛЖААНЫ ТОЙМ*\n\n"
-        text += f"📦 *Нийт борлуулалт:* {total_tons:,.0f} тонн\n"
-
-        val_strs = []
-        if total_usd > 0:
-            val_strs.append(f"${total_usd / 1e6:,.1f} сая")
-        if total_cny > 0:
-            val_strs.append(f"{total_cny / 1e6:,.1f} сая CNY")
-        if val_strs:
-            text += f"💰 *Үнийн дүн:* {' | '.join(val_strs)}\n"
-        text += "\n" + "—" * 20 + "\n\n"
-
-        emojis = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"]
-        for i, t in enumerate(trades):
-            emoji = emojis[i] if i < len(emojis) else "🔹"
-            comp = t.get("company", "Тодорхойгүй")
-            typ = t.get("type", "Бүтээгдэхүүн")
-            qty = t.get("tons", 0)
-            price = t.get("price", "-")
-            growth = str(t.get("growth", "0%"))
-
-            if "0%" in growth or growth == "0":
-                growth_str = "➖ Өөрчлөлтгүй"
-            elif "-" in growth:
-                growth_str = f"▼ {growth} буурсан"
-            else:
-                growth_str = f"▲ +{growth.replace('+', '')} өссөн"
-
-            item_total = t.get("total", "-")
-            amt_m = re.search(r"([\d,\.]+)\s*(USD|CNY|MNT)", item_total, re.IGNORECASE)
-            if amt_m:
-                amt = float(amt_m.group(1).replace(",", ""))
-                cur = amt_m.group(2).upper()
-                if cur == "USD":
-                    item_total = f"${amt / 1e6:,.1f} сая"
-                elif cur == "CNY":
-                    item_total = f"{amt / 1e6:,.1f} сая CNY"
-
-            text += f"{emoji} *{comp}* | _{typ}_\n"
-            text += f"▪️ *Хэмжээ:* {qty:,.0f} тонн\n"
-            text += f"▪️ *Хаалтын ханш:* {price} ({growth_str})\n"
-            text += f"▪️ *Нийт дүн:* {item_total}\n\n"
-
-        text += f"🔗 [Дэлгэрэнгүй унших]({url})"
-        return text
-    except Exception as e:
-        print(f"COMEX Хүснэгт задлахад алдаа: {e}")
+def format_comex_summary(trades, date_str, source_url):
+    """COMEX хэлцлүүдийн жагсаалтаас нэгдсэн Telegram мессеж бүрдүүлнэ."""
+    if not trades:
         return None
 
-def fetch_comex_news():
-    print("\n🔎 COMEX (Уул уурхайн бирж) шалгаж байна...")
-    url = f"{COMEX_BASE_URL}/show_trading_infos"
-    today = datetime.now(ZoneInfo("Asia/Ulaanbaatar"))
-    target_date_str = f"{today.month:02d}-р сарын {today.day:02d} өдрийн"
+    total_tons = sum(t.get("tons", 0.0) for t in trades)
+    total_usd = sum(t.get("amt", 0.0) for t in trades if t.get("cur") == "USD")
+    total_cny = sum(t.get("amt", 0.0) for t in trades if t.get("cur") == "CNY")
+    total_mnt = sum(t.get("amt", 0.0) for t in trades if t.get("cur") == "MNT")
 
+    text = f"📊 *COMEX — {date_str} УУЛ УУРХАЙН АРИЛЖААНЫ ТОЙМ*\n\n"
+    text += f"📦 *Нийт борлуулалт:* {total_tons:,.0f} тонн\n"
+
+    val_strs = []
+    if total_usd > 0:
+        val_strs.append(f"${total_usd / 1e6:,.2f} сая")
+    if total_cny > 0:
+        val_strs.append(f"{total_cny / 1e6:,.2f} сая CNY")
+    if total_mnt > 0:
+        val_strs.append(f"{total_mnt / 1e6:,.2f} сая ₮")
+    if val_strs:
+        text += f"💰 *Үнийн дүн:* {' | '.join(val_strs)}\n"
+    text += "\n" + "—" * 20 + "\n\n"
+
+    emojis = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"]
+    for i, t in enumerate(trades):
+        emoji = emojis[i] if i < len(emojis) else "🔹"
+        comp = t.get("company", "Тодорхойгүй")
+        typ = t.get("type", "Бүтээгдэхүүн")
+        qty = t.get("tons", 0.0)
+        price = t.get("price", "-")
+        growth_str = format_growth_str(t.get("growth", "0%"))
+
+        item_total = t.get("total", "-")
+        amt = t.get("amt")
+        cur = t.get("cur")
+        if amt is not None and amt > 0 and cur:
+            if cur == "USD":
+                item_total = f"${amt / 1e6:,.2f} сая"
+            elif cur == "CNY":
+                item_total = f"{amt / 1e6:,.2f} сая CNY"
+            elif cur == "MNT":
+                item_total = f"{amt / 1e6:,.2f} сая ₮"
+
+        text += f"{emoji} *{comp}* | _{typ}_\n"
+        text += f"▪️ *Хэмжээ:* {qty:,.0f} тонн\n"
+        text += f"▪️ *Хаалтын ханш:* {price} ({growth_str})\n"
+        text += f"▪️ *Нийт дүн:* {item_total}\n\n"
+
+    text += f"🔗 [Дэлгэрэнгүй унших]({source_url})"
+    return text
+
+def _apply_comex_kv(info, key_raw, val_raw):
+    """COMEX хүснэгтийн нэг (түлхүүр, утга) хосыг info толь бичигт онооно."""
+    key = key_raw.strip().lower()
+    val = val_raw.strip()
+    if not val or val in ("nan", "None", "-", "—"):
+        return
+
+    if "худалдагч" in key and "худалдан" not in key:
+        info["company"] = val
+    elif "ангилал" in key or "бүтээгдэхүүний төрөл" in key:
+        info["type"] = val.split("/")[0].strip()
+    elif "хэлцэл хийгдсэн үнэ" in key or ("хэлцэл" in key and "үнэ" in key):
+        info["price"] = val
+    elif "өсөлт" in key:
+        info["growth"] = val
+    elif "нийт үнийн дүн" in key or ("нийт" in key and "дүн" in key):
+        info["total"] = val
+        amt_m = re.search(r"([\d,\.]+)\s*(USD|CNY|MNT)", val, re.IGNORECASE)
+        if amt_m:
+            info["amt"] = to_number(amt_m.group(1))
+            info["cur"] = amt_m.group(2).upper()
+        else:
+            num = extract_first_number(val)
+            if num is not None and num > 0:
+                info["amt"] = num
+    elif "хэмжээ" in key and "тонн" in key:
+        if "арилжсан" in key or "tons" not in info:
+            tons = parse_lot_tons(val)
+            if tons > 0:
+                info["tons"] = tons
+    elif "тоо хэмжээ" in key and "tons" not in info:
+        tons = parse_lot_tons(val)
+        if tons > 0:
+            info["tons"] = tons
+
+def _extract_trades_from_grid(grid):
+    """Босоо (row[0]=түлхүүр) болон хэвтээ (grid[0]=гарчиг) хүснэгтийн аль алиныг нь задална."""
+    trades = []
+    if not grid or len(grid) < 2:
+        return trades
+
+    # 1. Босоо бүтэц (comex.mse.mn-ийн үндсэн загвар: 0-р багана = талбарын нэр, 1..N багана = хэлцэл)
+    col0_text = " ".join(r[0].lower() for r in grid if r)
+    if "худалдагч" in col0_text:
+        max_cols = max(len(r) for r in grid)
+        for col in range(1, max_cols):
+            info = {}
+            for row in grid:
+                if len(row) > col:
+                    _apply_comex_kv(info, row[0], row[col])
+            deal_price = extract_first_number(info.get("price")) or 0.0
+            if "company" in info and (deal_price > 0 or info.get("amt", 0.0) > 0):
+                trades.append(info)
+        return trades
+
+    # 2. Хэвтээ бүтэц (0-р мөр = гарчиг, 1..M мөр = хэлцэл)
+    headers = grid[0]
+    if any("худалдагч" in h.lower() for h in headers):
+        for row in grid[1:]:
+            info = {}
+            for col_i, hdr in enumerate(headers):
+                if col_i < len(row):
+                    _apply_comex_kv(info, hdr, row[col_i])
+            deal_price = extract_first_number(info.get("price")) or 0.0
+            if "company" in info and (deal_price > 0 or info.get("amt", 0.0) > 0):
+                trades.append(info)
+    return trades
+
+def parse_comex_table(url, date_str, session=None):
     try:
-        r = requests.get(url, headers=BROWSER_HEADERS, timeout=20, verify=False)
+        client = session or create_comex_session()
+        r = client.get(url, headers=COMEX_HEADERS, timeout=20, verify=False)
+        print(f"   ℹ️ COMEX URL HTTP {r.status_code}: {url} (SIZE={len(r.content):,})")
         if r.status_code != 200:
             return None
+
         soup = BeautifulSoup(r.text, "html.parser")
+        tables = soup.find_all("table")
+        if not tables:
+            print("   ℹ️ COMEX хуудсанд хүснэгт (<table>) олдсонгүй.")
+            return None
 
-        for a in soup.find_all("a", href=True):
-            title = re.sub(r"\s+", " ", a.get_text()).strip()
-            title_lower = title.lower()
-            if title_lower == "арилжааны мэдээлэл" or len(title) < 20:
+        trades = []
+        sample_keys = []
+        for table in tables:
+            grid = [
+                [td.get_text(" ", strip=True) for td in tr.find_all(["td", "th"])]
+                for tr in table.find_all("tr")
+            ]
+            grid = [g for g in grid if g]
+            if not grid:
                 continue
+            if not sample_keys:
+                sample_keys = [r[0][:40] for r in grid[:6] if r]
+            trades.extend(_extract_trades_from_grid(grid))
 
-            if "уул уурхайн бүтээгдэхүүний арилжааны мэдээ" in title_lower and target_date_str.lower() in title_lower:
-                link = urljoin(COMEX_BASE_URL, a["href"])
-                date_formatted = today.strftime("%Y.%m.%d")
+        if not trades:
+            print(f"   ℹ️ COMEX хүснэгт ({len(tables)} ш) дотор амжилттай хэлцэл олдсонгүй. Жишээ мөрүүд: {sample_keys}")
+            return None
 
-                print("   ✅ COMEX мэдээ олдлоо. Хүснэгт татаж байна...")
-                parsed_text = parse_comex_table(link, date_formatted)
-
-                if parsed_text:
-                    return parsed_text
-                return f"📊 *COMEX (Уул уурхай)*\n\n{title}\n\n🔗 [Дэлгэрэнгүй унших]({link})"
+        return format_comex_summary(trades, date_str, url)
     except Exception as e:
-        print(f"❌ COMEX алдаа: {e}")
-    return None
+        print(f"❌ COMEX хүснэгт задлахад алдаа ({url}): {e}")
+        return None
+
+def fetch_comex_from_mse_action(mse_session, mse_action, trade_dt):
+    """
+    2-Р ЭХ СУРВАЛЖ (Fallback): comex.mse.mn өдрийн хуудсаа хоцроосон эсвэл нийтлээгүй үед
+    mse.mn/trade дээрх comexAuction Server Action-аас тухайн өдрийн (trade_dt) амжилттай
+    хэлцлүүдийг шууд татаж бүрдүүлнэ.
+    """
+    if mse_session is None or not mse_action:
+        return None
+
+    target_ymd = trade_dt.strftime("%Y-%m-%d")
+    date_formatted = trade_dt.strftime("%Y.%m.%d")
+    print(f"   🔄 Fallback: mse.mn comexAuction-аас {target_ymd} өдрийн хэлцлүүдийг шалгаж байна...")
+
+    attempts = [
+        (MSE_TRADE_URL, MSE_TRADE_ROUTER_STATE_TREE),
+        (MSE_URL, NEXT_ROUTER_STATE_TREE),
+    ]
+
+    items = None
+    for t_url, r_tree in attempts:
+        try:
+            resp, _ = call_mse_endpoint(
+                mse_session,
+                "comexAuction",
+                mse_action,
+                parameter="?lang=mn&page=1&perPage=100",
+                target_url=t_url,
+                router_state_tree=r_tree,
+            )
+            parsed_items = parse_comex_auction_rsc(resp.content.decode("utf-8", errors="ignore"))
+            if isinstance(parsed_items, list) and len(parsed_items) > 0:
+                items = parsed_items
+                print(f"   ✅ comexAuction-аас {len(items)} сүүлийн хэлцэл ирлээ ({t_url}).")
+                break
+        except Exception as e:
+            print(f"   ⚠️ comexAuction дуудахад алдаа ({t_url}): {e}")
+
+    if not items:
+        return None
+
+    trades = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        item_ymd = extract_item_ymd(item.get("starttime"))
+        if item_ymd != target_ymd:
+            continue
+
+        price_raw = item.get("price")
+        deal_price = extract_first_number(price_raw)
+        if deal_price is None or deal_price <= 0:
+            continue  # Амжилтгүй/хэлцэл хийгдээгүй багцыг алгасна
+
+        company = fix_encoding(item.get("name", ""))
+        category = fix_encoding(item.get("categoryName", "")).split("/")[0].strip()
+        tons = extract_first_number(item.get("lot")) or 0.0
+        min_p = item.get("min_price")
+        growth = item.get("per") if item.get("per") is not None else "0%"
+        total_raw = item.get("total")
+        total_str = str(total_raw).strip() if total_raw is not None else "-"
+        price_str = str(price_raw).strip()
+
+        curr_m = re.search(r"(USD|CNY|MNT)", f"{price_str} {min_p or ''} {total_str}", re.IGNORECASE)
+        cur = curr_m.group(1).upper() if curr_m else None
+        if cur and cur not in price_str.upper():
+            price_str = f"{price_str} {cur}"
+
+        amt = extract_first_number(total_str)
+        if (amt is None or amt <= 0) and tons > 0 and deal_price > 0:
+            amt = tons * deal_price
+
+        info = {
+            "company": company or "Тодорхойгүй",
+            "type": category or "Бүтээгдэхүүн",
+            "tons": tons,
+            "price": price_str,
+            "growth": str(growth),
+            "total": total_str,
+        }
+        if amt is not None and amt > 0:
+            info["amt"] = amt
+        if cur:
+            info["cur"] = cur
+
+        trades.append(info)
+
+    if not trades:
+        print(f"   ℹ️ comexAuction дээр {target_ymd} өдрийн амжилттай хэлцэл олдсонгүй.")
+        return None
+
+    print(f"   ✅ comexAuction-аас {target_ymd} өдрийн {len(trades)} амжилттай хэлцэл олдлоо.")
+    return format_comex_summary(trades, date_formatted, MSE_TRADE_URL)
+
+def fetch_comex_news(trade_dt, mse_session=None, mse_action=None):
+    """
+    resolve_trade_date()-ээр баталгаажсан бодит арилжааны огноо (trade_dt)-оор
+    COMEX-ийн мэдээг 2 эх сурвалжаас дараалан шалгаж татна:
+      1) comex.mse.mn (Laravel сесс + шууд URL + жагсаалтын хуудас)
+      2) mse.mn/trade -> comexAuction Server Action (comex.mse.mn хоцорсон/404 үед)
+    """
+    print(f"\n🔎 COMEX (Уул уурхайн бирж) шалгаж байна ({trade_dt})...")
+    ymd = trade_dt.strftime("%Y-%m-%d")
+    date_formatted = trade_dt.strftime("%Y.%m.%d")
+
+    comex_session = create_comex_session()
+    list_html = ""
+
+    # 1. Жагсаалтын хуудсаар орж Laravel XSRF-TOKEN & comex_session күүкигээ авна
+    try:
+        r_list = comex_session.get(COMEX_LIST_URL, headers=COMEX_HEADERS, timeout=20, verify=False)
+        print(f"   🍪 COMEX сесс (HTTP {r_list.status_code}): cookies={list(comex_session.cookies.keys())}")
+        if r_list.status_code == 200:
+            list_html = r_list.text
+    except Exception as e:
+        print(f"   ⚠️ COMEX жагсаалтын хуудас дуудахад алдаа: {e}")
+
+    # 2. Шууд огнооны URL-аар татах: https://comex.mse.mn/show_trading_infos/YYYY-MM-DD
+    direct_url = f"{COMEX_LIST_URL}/{ymd}"
+    parsed_direct = parse_comex_table(direct_url, date_formatted, session=comex_session)
+    if parsed_direct:
+        print(f"   ✅ COMEX мэдээ шууд URL-аас амжилттай татагдлаа: {direct_url}")
+        return parsed_direct
+
+    # 3. Жагсаалтын хуудаснаас тухайн огнооны линкийг уян хатан хайх
+    matched_stub = None
+    if list_html:
+        date_patterns = [
+            ymd,
+            date_formatted,
+            f"{trade_dt.month:02d}-р сарын {trade_dt.day:02d}",
+            f"{trade_dt.month}-р сарын {trade_dt.day}",
+            f"{trade_dt.month:02d} дугаар сарын {trade_dt.day:02d}",
+            f"{trade_dt.month} дугаар сарын {trade_dt.day}",
+        ]
+        try:
+            soup = BeautifulSoup(list_html, "html.parser")
+            for a in soup.find_all("a", href=True):
+                href = a["href"].strip()
+                title = re.sub(r"\s+", " ", a.get_text()).strip()
+                title_lower = title.lower()
+
+                matched_href = ymd in href
+                matched_title = (
+                    len(title) >= 15
+                    and "арилжааны мэдээ" in title_lower
+                    and any(pat.lower() in title_lower for pat in date_patterns)
+                )
+
+                if matched_href or matched_title:
+                    link = urljoin(COMEX_BASE_URL, href)
+                    print(f"   ✅ COMEX линк олдлоо: {link} ({title})")
+                    if link != direct_url:
+                        parsed_text = parse_comex_table(link, date_formatted, session=comex_session)
+                        if parsed_text:
+                            return parsed_text
+                    matched_stub = f"📊 *COMEX — {date_formatted} (Уул уурхай)*\n\n{title}\n\n🔗 [Дэлгэрэнгүй унших]({link})"
+                    break
+        except Exception as e:
+            print(f"❌ COMEX жагсаалт задлахад алдаа: {e}")
+
+    # 4. Fallback: mse.mn comexAuction Server Action-аас тухайн өдрийн амжилттай хэлцлүүдийг татах
+    mse_comex_text = fetch_comex_from_mse_action(mse_session, mse_action, trade_dt)
+    if mse_comex_text:
+        return mse_comex_text
+
+    return matched_stub
 
 # ==========================================
-# 6. МХБ ДАТА ТАТАХ & БАТАЛГААЖУУЛАХ
+# 6. БОДИТ АРИЛЖААНЫ ОГНОО & МХБ ДАТА ТАТАХ
 # ==========================================
 
-def fetch_mse_data():
+def resolve_trade_date(update_time=None, now=None):
+    """
+    Тайлангийн огноо = өгөгдлийн БОДИТ арилжааны өдөр, ажиллуулсан өдөр БИШ.
+    1) МХБ-ийн updateTime хариунаас огноо гарвал түүнийг ашиглана.
+    2) Үгүй бол Улаанбаатарын цагаар: ажлын өдрийн 10:00-оос өмнө эсвэл амралтын өдөр бол сүүлчийн ажлын өдөр.
+    """
+    now = now or datetime.now(UB_TZ)
+    text = update_time if isinstance(update_time, str) else json.dumps(update_time or "", ensure_ascii=False)
+    m = re.search(r"(20\d{2})[-./](\d{1,2})[-./](\d{1,2})", text)
+    if m:
+        try:
+            d = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).date()
+            if d <= now.date():
+                return d
+        except ValueError:
+            pass
+    d = now.date()
+    if now.weekday() < 5 and now.hour < 10:
+        d -= timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d
+
+def fetch_mse_data(mn_now):
     print("=" * 70)
     print("МХБ ӨДРИЙН АРИЛЖААНЫ DATA ТАТАЛТ")
     print("=" * 70)
 
     session, active_action = resolve_mse_session()
 
-    # Сүүлийн шинэчлэгдсэн цагийг шалгах (updateTime endpoint)
+    upd_parsed = None
     try:
         _, upd_parsed = call_mse_endpoint(session, "updateTime", active_action, parameter="")
-        if upd_parsed:
-            print(f"🕒 МХБ сервер дээрх updateTime: {upd_parsed}")
-    except Exception:
-        pass
+        print(f"🕒 МХБ сервер дээрх updateTime: {upd_parsed!r}")
+    except Exception as e:
+        print(f"⚠️ updateTime шалгахад алдаа: {e}")
 
     all_records = []
     validation = []
@@ -545,7 +911,13 @@ def fetch_mse_data():
             for obj in parsed:
                 if not isinstance(obj, dict):
                     continue
-                ticker = obj.get("companySymbol") or obj.get("bondSymbol")
+                raw_ticker = (
+                    obj.get("companySymbol")
+                    or obj.get("bondSymbol")
+                    or obj.get("symbol")
+                    or obj.get("code")
+                )
+                ticker = str(raw_ticker).strip() if raw_ticker is not None else ""
                 if not ticker:
                     continue
 
@@ -642,14 +1014,33 @@ def fetch_mse_data():
         except Exception as e:
             print(f"   ❌ COUNT ERROR: {e}")
 
-    mn_now = datetime.now(ZoneInfo("Asia/Ulaanbaatar"))
-    trade_date = f"{mn_now.year} ОНЫ {mn_now.month} ДҮГЭЭР САРЫН {mn_now.day}-НЫ ӨДРИЙН"
+    td = resolve_trade_date(upd_parsed, now=mn_now)
+    print(f"📅 Тайлангийн огноо: {td} (updateTime={upd_parsed!r})")
+    trade_date = f"{td.year} ОНЫ {td.month} ДҮГЭЭР САРЫН {td.day}-НЫ ӨДРИЙН"
     validation_df = pd.DataFrame(validation)
-    return df, trade_date, count_data, validation_df
+    return df, td, trade_date, count_data, validation_df, session, active_action
 
 # ==========================================
-# 7. TEXT SUMMARY (БҮХ БҮЛГИЙГ БАГТААСАН ЗАГВАР)
+# 7. TEXT SUMMARY (ТИКЕР КОДТОЙ БАГЦЫН АРИЛЖАА)
 # ==========================================
+
+def _format_ticker_section(sub_df, title, is_usd=False):
+    active = sub_df[sub_df["Дүн"] > 0]
+    if active.empty:
+        return ""
+    grouped = (
+        active.groupby("Тикер", as_index=False)
+        .agg({"Ширхэг": "sum", "Дүн": "sum"})
+        .sort_values("Дүн", ascending=False)
+    )
+    out = f"{title}\n"
+    for _, row in grouped.iterrows():
+        amt_txt = f"${row['Дүн']:,.2f}" if is_usd else f"{row['Дүн']:,.0f} ₮"
+        out += f"▪️ *{row['Тикер']}* — {row['Ширхэг']:,.0f} ширхэг | {amt_txt}\n"
+    if len(grouped) > 1:
+        total_amt = f"${active['Дүн'].sum():,.2f}" if is_usd else f"{active['Дүн'].sum():,.0f} ₮"
+        out += f"▪️ Нийт: {active['Ширхэг'].sum():,.0f} ширхэг | {total_amt}\n"
+    return out + "\n"
 
 def generate_summary_text(df, trade_date, count_data):
     if df.empty:
@@ -732,23 +1123,9 @@ def generate_summary_text(df, trade_date, count_data):
         text += f"▪️ Ширхэг: {zg_df['Ширхэг'].sum():,.0f}\n"
         text += f"▪️ Нийт үнийн дүн: {zg_df['Дүн'].sum():,.0f} ₮\n\n"
 
-    block_df = df[df["Ангилал"] == "Багцын арилжаа"]
-    if not block_df.empty and block_df["Дүн"].sum() > 0:
-        text += "📦 *Багцын арилжаа:*\n"
-        text += f"▪️ Ширхэг: {block_df['Ширхэг'].sum():,.0f}\n"
-        text += f"▪️ Нийт үнийн дүн: {block_df['Дүн'].sum():,.0f} ₮\n\n"
-
-    block_usd_df = df[df["Ангилал"] == "Багцын арилжаа USD"]
-    if not block_usd_df.empty and block_usd_df["Дүн"].sum() > 0:
-        text += "📦 *Багцын арилжаа (USD):*\n"
-        text += f"▪️ Ширхэг: {block_usd_df['Ширхэг'].sum():,.0f}\n"
-        text += f"▪️ Нийт үнийн дүн: ${block_usd_df['Дүн'].sum():,.2f}\n\n"
-
-    aon_df = df[df["Ангилал"] == "AON арилжаа"]
-    if not aon_df.empty and aon_df["Дүн"].sum() > 0:
-        text += "🤝 *AON арилжаа:*\n"
-        text += f"▪️ Ширхэг: {aon_df['Ширхэг'].sum():,.0f}\n"
-        text += f"▪️ Нийт үнийн дүн: {aon_df['Дүн'].sum():,.0f} ₮\n\n"
+    text += _format_ticker_section(df[df["Ангилал"] == "Багцын арилжаа"], "📦 *Багцын арилжаа:*", is_usd=False)
+    text += _format_ticker_section(df[df["Ангилал"] == "Багцын арилжаа USD"], "📦 *Багцын арилжаа (USD):*", is_usd=True)
+    text += _format_ticker_section(df[df["Ангилал"] == "AON арилжаа"], "🤝 *AON арилжаа:*", is_usd=False)
 
     return text
 
@@ -859,6 +1236,18 @@ def send_telegram_message(text):
         print("Telegram message status:", response.status_code)
         if not response.ok:
             print("Telegram error text:", response.text[:1000])
+            if response.status_code == 400 and "parse entities" in response.text.lower():
+                print("⚠️ Markdown parse алдаа — энгийн текстээр дахин илгээж байна...")
+                response = requests.post(
+                    url,
+                    data={
+                        "chat_id": CHANNEL,
+                        "text": text,
+                        "disable_web_page_preview": True
+                    },
+                    timeout=30
+                )
+                print("Telegram fallback status:", response.status_code)
         return response.ok
     except Exception as e:
         print("❌ Telegram message error:", e)
@@ -881,7 +1270,7 @@ def print_validation(validation_df):
         print(f"{endpoint:<28} ROWS={actual:<4} COUNT={expected!s:<4} {check}")
 
 def save_local_data(df, validation_df):
-    timestamp = datetime.now(ZoneInfo("Asia/Ulaanbaatar")).strftime("%Y%m%d_%H%M%S")
+    timestamp = datetime.now(UB_TZ).strftime("%Y%m%d_%H%M%S")
     csv_file = f"mse_today_{timestamp}.csv"
     validation_file = f"mse_validation_{timestamp}.csv"
 
@@ -895,15 +1284,48 @@ def save_local_data(df, validation_df):
 # ==========================================
 
 def main():
-    print("\n🚀 МХБ & COMEX ӨДРИЙН АРИЛЖААНЫ БОТ ЭХЭЛЛЭЭ...\n")
+    mn_now = datetime.now(UB_TZ)
+    weekday_names = ["Даваа", "Мягмар", "Лхагва", "Пүрэв", "Баасан", "Бямба", "Ням"]
+    print(
+        f"\n🚀 МХБ & COMEX ӨДРИЙН АРИЛЖААНЫ БОТ ЭХЭЛЛЭЭ "
+        f"({mn_now.strftime('%Y-%m-%d %H:%M')} УБ, {weekday_names[mn_now.weekday()]}, FORCE_RUN={FORCE_RUN})...\n"
+    )
+
+    if (
+        not FORCE_RUN
+        and os.getenv("GITHUB_EVENT_NAME") != "schedule"
+        and (mn_now.weekday() == 6 or (mn_now.weekday() == 5 and mn_now.hour >= 10))
+    ):
+        print(f"⏭️ Өнөөдөр {weekday_names[mn_now.weekday()]} гараг (амралтын өдөр) тул бот зогслоо.")
+        return
+
+    max_late_raw = (os.getenv("MAX_LATE_HOURS") or "").strip()
+    if os.getenv("GITHUB_EVENT_NAME") == "schedule" and not FORCE_RUN and max_late_raw:
+        sched_str = (os.getenv("SCHEDULE_HHMM") or "18:30").strip()
+        sh, sm = (int(x) for x in sched_str.split(":"))
+        scheduled = mn_now.replace(hour=sh, minute=sm, second=0, microsecond=0)
+        if mn_now < scheduled - timedelta(minutes=6):
+            scheduled -= timedelta(days=1)
+        late_h = (mn_now - scheduled).total_seconds() / 3600
+        max_late = float(max_late_raw)
+        if not (-0.1 <= late_h <= max_late):
+            print(
+                f"⏭️ Хуваарьт ажиллалт {late_h:+.1f} цагаар зөрсөн "
+                f"({mn_now.strftime('%Y-%m-%d %H:%M')} УБ, хуваарь {sh:02d}:{sm:02d}) — "
+                f"буруу цагт мэдээ гаргахгүй тул алгаслаа."
+            )
+            return
 
     # 1. Үндсэн МХБ дата татах
-    df, trade_date, count_data, validation_df = fetch_mse_data()
+    df, trade_dt, trade_date, count_data, validation_df, mse_session, mse_action = fetch_mse_data(mn_now)
     print_validation(validation_df)
 
+    minutes = mn_now.hour * 60 + mn_now.minute
+    if trade_dt == mn_now.date() and mn_now.weekday() < 5 and 10 * 60 <= minutes < 13 * 60 + 5:
+        trade_date += " (ТҮР — АРИЛЖАА ДУУСААГҮЙ)"
+
     if df.empty:
-        print("\n❌ МХБ өгөгдөл олдсонгүй.")
-        send_telegram_message("⚠️ МХБ-ийн өнөөдрийн арилжааны дата олдсонгүй.")
+        print("\n❌ МХБ өгөгдөл олдсонгүй. Суваг руу алдааны мессеж илгээхгүй.")
     else:
         save_local_data(df, validation_df)
         summary_text = generate_summary_text(df, trade_date, count_data)
@@ -916,13 +1338,13 @@ def main():
         if heatmap_buf:
             send_telegram_photo(heatmap_buf, "📊 МХБ-ийн хувьцааны арилжааны хөдөлгөөн")
 
-    # 2. COMEX Уул уурхайн биржийн мэдээг шалгаж явуулах
-    comex_text = fetch_comex_news()
+    # 2. COMEX Уул уурхайн биржийн мэдээг МХБ-ийн бодит арилжааны огноогоор (trade_dt) татах
+    comex_text = fetch_comex_news(trade_dt, mse_session=mse_session, mse_action=mse_action)
     if comex_text:
         print("   ✅ COMEX мэдээ Телеграм руу илгээгдэж байна...")
         send_telegram_message(comex_text)
     else:
-        print("   ℹ️ Өнөөдрийн COMEX мэдээ одоогоор гараагүй эсвэл олдсонгүй.")
+        print(f"   ℹ️ {trade_dt} өдрийн COMEX мэдээ хоёр эх сурвалжаас аль алинаас нь олдсонгүй.")
 
     print("\n" + "=" * 70 + "\n✅ АЖИЛЛАЖ ДУУСЛАА\n" + "=" * 70)
 
