@@ -577,7 +577,18 @@ def _apply_comex_kv(info, key_raw, val_raw):
     if not val or val in ("nan", "None", "-", "—"):
         return
 
-    if "худалдагч" in key and "худалдан" not in key:
+    non_name_seller_keys = (
+        "худалдан", "хаяг", "байршил", "утас", "мэйл", "майл",
+        "цахим", "регистр", "данс", "банк", "төлөөл", "вэб", "веб",
+    )
+
+    if "худалдагч" in key and "нэр" in key and "худалдан" not in key:
+        info["company"] = val
+    elif (
+        "худалдагч" in key
+        and "company" not in info
+        and not any(bad in key for bad in non_name_seller_keys)
+    ):
         info["company"] = val
     elif "ангилал" in key or "бүтээгдэхүүний төрөл" in key:
         info["type"] = val.split("/")[0].strip()
