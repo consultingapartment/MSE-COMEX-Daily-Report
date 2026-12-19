@@ -1,12 +1,18 @@
 # ==========================================
-# МХБ & COMEX ӨДРИЙН АРИЛЖААНЫ ТОЙМ - TELEGRAM BOT (ШИНЭЧИЛСЭН БҮРЭН КОД)
-# Багцын арилжааны тикер код + 2 эх сурвалжтай COMEX (comex.mse.mn + mse.mn/trade comexAuction fallback)
-# + resolve_trade_date + FORCE_RUN + Auto Next-Action + Telegram Markdown Fallback
+# МХБ & COMEX ӨДРИЙН АРИЛЖААНЫ ТОЙМ - TELEGRAM BOT (НЭГТГЭСЭН БҮРЭН ЭХ КОД)
+# - Багц & AON арилжааны тикер код
+# - 2 эх сурвалжтай COMEX (comex.mse.mn Laravel Session + mse.mn comexAuction fallback)
+# - COMEX худалдагчийн нэр/хаяг ялгах засвар (_apply_comex_kv)
+# - Бодит арилжааны огноо (resolve_trade_date) & MAX_LATE_HOURS шөнө дундын засвар
+# - Auto Next-Action (404/410 fast fallback)
+# - Telegram Retry (ConnectionResetError 104 / 429 / 5xx) + Markdown Fallback
 # ==========================================
 
 import os
 import re
 import io
+import sys
+import time
 import json
 import urllib3
 import requests
@@ -46,7 +52,7 @@ COMEX_BASE_URL = "https://comex.mse.mn"
 COMEX_LIST_URL = "https://comex.mse.mn/show_trading_infos"
 
 DEFAULT_NEXT_ACTION = (
-    os.getenv("MSE_NEXT_ACTION") or "7f15ecc768683d85b3e8f80304cb1bba603ff76b3e"
+    os.getenv("MSE_NEXT_ACTION") or "7f36f424c992d36a7cf052c5c4f5797966438d893e"
 ).strip()
 
 NEXT_ROUTER_STATE_TREE = (
@@ -166,9 +172,7 @@ def to_number(value):
 
 def extract_first_number(value):
     """'121.00 USD', '1,265.50 CNY' зэрэг валюттай текстээс эхний тоог гаргана."""
-    if value is None:
-        return None
-    if isinstance(value, bool):
+    if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float, np.number)):
         return float(value)
@@ -737,7 +741,7 @@ def fetch_comex_from_mse_action(mse_session, mse_action, trade_dt):
         price_raw = item.get("price")
         deal_price = extract_first_number(price_raw)
         if deal_price is None or deal_price <= 0:
-            continue  # Амжилтгүй/хэлцэл хийгдээгүй багцыг алгасна
+            continue
 
         company = fix_encoding(item.get("name", ""))
         category = fix_encoding(item.get("categoryName", "")).split("/")[0].strip()
@@ -1207,62 +1211,95 @@ def create_heatmap(df, title):
     return buf
 
 # ==========================================
-# 9. TELEGRAM ИЛГЭЭХ ФУНКЦҮҮД
+# 9. TELEGRAM ИЛГЭЭХ ФУНКЦҮҮД (RETRY ХАМГААЛАЛТТАЙ)
 # ==========================================
+
+def _post_telegram(url, data, photo_buf=None, max_retries=4):
+    """Сүлжээ тасрах (ConnectionResetError 104), 429, 5xx алдаанд дахин оролдоно."""
+    for attempt in range(1, max_retries + 1):
+        try:
+            files = None
+            if photo_buf is not None:
+                photo_buf.seek(0)
+                files = {"photo": ("chart.png", photo_buf, "image/png")}
+
+            response = requests.post(url, data=data, files=files, timeout=30)
+            if response.ok:
+                return response
+
+            if response.status_code == 429:
+                wait_sec = 2 * attempt
+                try:
+                    wait_sec = int(response.json().get("parameters", {}).get("retry_after", wait_sec)) + 1
+                except Exception:
+                    pass
+                print(f"⚠️ Telegram HTTP 429 (оролдлого {attempt}/{max_retries}) — {wait_sec}с хүлээнэ...")
+                time.sleep(wait_sec)
+                continue
+
+            if response.status_code >= 500 and attempt < max_retries:
+                wait_sec = 2 * attempt
+                print(f"⚠️ Telegram HTTP {response.status_code} (оролдлого {attempt}/{max_retries}) — {wait_sec}с хүлээнэ...")
+                time.sleep(wait_sec)
+                continue
+
+            return response
+        except requests.exceptions.RequestException as e:
+            print(f"⚠️ Telegram холболтын алдаа (оролдлого {attempt}/{max_retries}): {e}")
+            if attempt < max_retries:
+                time.sleep(2 * attempt)
+    return None
 
 def send_telegram_photo(photo_buf, caption=""):
     if not BOT_TOKEN:
         print("⚠️ BOT_TOKEN тохируулагдаагүй.")
         return False
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
-    try:
-        response = requests.post(
-            url,
-            files={"photo": ("chart.png", photo_buf, "image/png")},
-            data={"chat_id": CHANNEL, "caption": caption},
-            timeout=30
-        )
-        print("Telegram photo status:", response.status_code)
-        return response.ok
-    except Exception as e:
-        print("❌ Telegram photo error:", e)
+    response = _post_telegram(
+        url,
+        data={"chat_id": CHANNEL, "caption": caption},
+        photo_buf=photo_buf,
+    )
+    if response is None:
+        print("❌ Telegram photo илгээлт бүх оролдлогоор амжилтгүй боллоо.")
         return False
+    print("Telegram photo status:", response.status_code)
+    if not response.ok:
+        print("Telegram photo error text:", response.text[:1000])
+    return response.ok
 
 def send_telegram_message(text):
     if not BOT_TOKEN:
         print("⚠️ BOT_TOKEN тохируулагдаагүй.")
         return False
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    try:
-        response = requests.post(
-            url,
-            data={
+    payload = {
+        "chat_id": CHANNEL,
+        "text": text,
+        "parse_mode": "Markdown",
+        "disable_web_page_preview": True,
+    }
+    response = _post_telegram(url, data=payload)
+    if response is None:
+        print("❌ Telegram message илгээлт бүх оролдлогоор амжилтгүй боллоо.")
+        return False
+
+    print("Telegram message status:", response.status_code)
+    if not response.ok:
+        print("Telegram error text:", response.text[:1000])
+        if response.status_code == 400 and "parse entities" in response.text.lower():
+            print("⚠️ Markdown parse алдаа — энгийн текстээр дахин илгээж байна...")
+            plain_payload = {
                 "chat_id": CHANNEL,
                 "text": text,
-                "parse_mode": "Markdown",
-                "disable_web_page_preview": True
-            },
-            timeout=30
-        )
-        print("Telegram message status:", response.status_code)
-        if not response.ok:
-            print("Telegram error text:", response.text[:1000])
-            if response.status_code == 400 and "parse entities" in response.text.lower():
-                print("⚠️ Markdown parse алдаа — энгийн текстээр дахин илгээж байна...")
-                response = requests.post(
-                    url,
-                    data={
-                        "chat_id": CHANNEL,
-                        "text": text,
-                        "disable_web_page_preview": True
-                    },
-                    timeout=30
-                )
-                print("Telegram fallback status:", response.status_code)
-        return response.ok
-    except Exception as e:
-        print("❌ Telegram message error:", e)
-        return False
+                "disable_web_page_preview": True,
+            }
+            fallback = _post_telegram(url, data=plain_payload)
+            if fallback is not None:
+                print("Telegram fallback status:", fallback.status_code)
+                return fallback.ok
+            return False
+    return response.ok
 
 # ==========================================
 # 10. VALIDATION ХЭВЛЭХ & CSV ХАДГАЛАХ
@@ -1327,6 +1364,8 @@ def main():
             )
             return
 
+    send_failed = False
+
     # 1. Үндсэн МХБ дата татах
     df, trade_dt, trade_date, count_data, validation_df, mse_session, mse_action = fetch_mse_data(mn_now)
     print_validation(validation_df)
@@ -1343,19 +1382,33 @@ def main():
         print("\n" + "=" * 70 + "\nTELEGRAM SUMMARY\n" + "=" * 70)
         print(summary_text)
 
-        send_telegram_message(summary_text)
+        if not send_telegram_message(summary_text):
+            print("❌ МХБ-ийн текст мэдээг Telegram руу илгээж чадсангүй.")
+            send_failed = True
 
         heatmap_buf = create_heatmap(df, f"МХБ НЭГДСЭН ЗУРАГ ({trade_date})")
         if heatmap_buf:
-            send_telegram_photo(heatmap_buf, "📊 МХБ-ийн хувьцааны арилжааны хөдөлгөөн")
+            time.sleep(1.0)
+            if not send_telegram_photo(heatmap_buf, "📊 МХБ-ийн хувьцааны арилжааны хөдөлгөөн"):
+                print("❌ Heatmap зургийг Telegram руу илгээж чадсангүй.")
+                send_failed = True
 
     # 2. COMEX Уул уурхайн биржийн мэдээг МХБ-ийн бодит арилжааны огноогоор (trade_dt) татах
     comex_text = fetch_comex_news(trade_dt, mse_session=mse_session, mse_action=mse_action)
     if comex_text:
+        print("\n" + "=" * 70 + "\nCOMEX SUMMARY\n" + "=" * 70)
+        print(comex_text)
+        time.sleep(1.5)
         print("   ✅ COMEX мэдээ Телеграм руу илгээгдэж байна...")
-        send_telegram_message(comex_text)
+        if not send_telegram_message(comex_text):
+            print("❌ COMEX мэдээг Telegram руу илгээж чадсангүй.")
+            send_failed = True
     else:
         print(f"   ℹ️ {trade_dt} өдрийн COMEX мэдээ хоёр эх сурвалжаас аль алинаас нь олдсонгүй.")
+
+    if send_failed:
+        print("\n" + "=" * 70 + "\n❌ ЗАРИМ TELEGRAM ИЛГЭЭЛТ АМЖИЛТГҮЙ БОЛЛОО\n" + "=" * 70)
+        sys.exit(1)
 
     print("\n" + "=" * 70 + "\n✅ АЖИЛЛАЖ ДУУСЛАА\n" + "=" * 70)
 
