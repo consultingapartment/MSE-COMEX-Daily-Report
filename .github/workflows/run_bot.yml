@@ -2,8 +2,8 @@ name: MSE Telegram Bot Daily Run
 
 on:
   schedule:
-    # Зөвхөн ажлын өдрүүдэд (Даваа - Баасан) UTC 08:15 буюу Монголын 16:15 цагт ажиллана.
-    - cron: '15 8 * * 1-5'
+    # Зөвхөн ажлын өдрүүдэд (Даваа - Баасан) UTC 10:30 буюу Улаанбаатарын 18:30 цагт ажиллана.
+    - cron: '30 10 * * 1-5'
   workflow_dispatch:
     inputs:
       force_run:
@@ -34,5 +34,6 @@ jobs:
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHANNEL: ${{ secrets.CHANNEL }}
+          MSE_NEXT_ACTION: ${{ secrets.MSE_NEXT_ACTION }}
           FORCE_RUN: ${{ github.event.inputs.force_run || 'false' }}
         run: python bot.py
